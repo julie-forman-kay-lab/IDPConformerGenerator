@@ -42,7 +42,7 @@ from idpconfgen.components.sidechain_packing import (
     )
 from idpconfgen.components.xmer_probs import (
     add_xmer_arg,
-    compress_xmer_to_key,
+    fit_xmer_to_sizes,
     prepare_xmer_probs,
     )
 from idpconfgen.core.build_definitions import (
@@ -69,6 +69,7 @@ from idpconfgen.libs.libbuild import (
     init_confmasks,
     prepare_energy_function,
     prepare_slice_dict,
+    reduce_dssp_codes,
     share_slices,
     )
 from idpconfgen.libs.libcalc import (
@@ -77,18 +78,22 @@ from idpconfgen.libs.libcalc import (
     make_coord_Q,
     make_coord_Q_COO,
     make_coord_Q_planar,
-    make_seq_probabilities,
     place_sidechain_template,
     rotate_coordinates_Q_njit,
     rrd10_njit,
     )
+from idpconfgen.libs.libcsss import (
+    fit_csss_to_sequence,
+    get_csss_keys,
+    get_dssp_codes,
+    match_csss_to_database,
+    normalize_csss,
+    read_csss,
+    remove_csss_without_fragments,
+    )
 from idpconfgen.libs.libfilter import aligndb
 from idpconfgen.libs.libhigherlevel import bgeo_reduce
-from idpconfgen.libs.libio import (
-    make_folder_or_cwd,
-    read_dict_from_json,
-    read_dictionary_from_disk,
-    )
+from idpconfgen.libs.libio import make_folder_or_cwd, read_dictionary_from_disk
 from idpconfgen.libs.libparse import (
     fill_list,
     get_seq_chunk_njit,
@@ -297,7 +302,16 @@ ap.add_argument(
         'Input .JSON file for probabilistic CSSS. '
         'Will use DSSP codes in this .JSON instead of --dhelix, --dstrand, '
         '--dany. Requires --dloop-off. CSSS.JSON file is as created by the '
-        '`idpconfgen csssconv` or `idpconfgen makecsss` command.'
+        '`idpconfgen csssconv` or `idpconfgen makecsss` command. '
+        'Residues are numbered from 1 along the input sequence. Residues '
+        'that are not in the file sample any secondary structure. '
+        'With a database of reduced secondary structure codes '
+        '(`sscalc -rd`), the DSSP codes of the file are sampled as their '
+        'reduced codes (L, H or E). With a database of DSSP codes, each '
+        'code is sampled by itself, and L, H and E stand for the loop, '
+        'helix and strand codes that the residue does not give by '
+        'themselves. Residue substitutions (`-urestol`, `-edss50`) can be '
+        'used together to sample from more fragments.'
         ),
     default=None,
     )
@@ -419,19 +433,17 @@ def parse_CSSS(path2csss):
     set
         A set with all the different secondary structure keys identified in the
         CSSS.JSON file.
+
+    Raises
+    ------
+    CSSSError
+        If the file cannot be used for sampling: wrong residue numbers,
+        secondary structure codes or probabilities.
     """
     # this function was originally done by @menoliu
     # @joaomcteixeira gave it a touch
-    csss_dict = read_dict_from_json(path2csss)
-    all_dssps = set()
-
-    # we can use this implementation because dictionaries are sorted by default
-    for _resid, dssps in csss_dict.items():
-        probabilities = list(dssps.values())
-        all_dssps.update(dssps.keys())
-        prob_normalized = make_seq_probabilities(probabilities)
-        for dssp_code, prob_n in zip(dssps.keys(), prob_normalized):
-            dssps[dssp_code] = prob_n
+    csss_dict = normalize_csss(read_csss(path2csss))
+    all_dssps = set(get_csss_keys(csss_dict))
 
     return csss_dict, all_dssps
 
@@ -460,6 +472,8 @@ def main(
         output_folder=None,
         energy_log='energies.log',
         sidechain_method=DEFAULT_SDM,
+        energy_threshold_backbone=100.0,
+        energy_threshold_sidechains=250.0,
         **kwargs,  # other kwargs target energy function, for example.
         ):
     """
@@ -478,6 +492,8 @@ def main(
             'Note (dloop, dstrand, dhelix), dany, duser, and '
             'custom_sampling are mutually exclusive.'
             )
+        if custom_sampling and dloop and not any((dhelix, dstrand, dany, duser)):  # noqa: E501
+            emsg += ' Add `--dloop-off` to use `-csss`.'
         raise ValueError(emsg)
     elif _sum < 1:
         raise ValueError("Give at least one sampling option.")
@@ -560,7 +576,6 @@ def main(
 
     # set up the information from CSSS.JSON files
     csss_dict = False
-    csss_dssp_regexes = None
 
     all_valid_ss_codes = ''.join(dssp_ss_keys.valid)
 
@@ -579,20 +594,13 @@ def main(
         dssp_regexes = [all_valid_ss_codes]
 
     elif custom_sampling:
-        csss_dict, csss_dssp_regexes = parse_CSSS(custom_sampling)
+        # the csss file is checked here, before reading the database
+        csss_dict, _ = parse_CSSS(custom_sampling)
+        csss_dict = fit_csss_to_sequence(csss_dict, len(input_seq))
 
-        # If the user wants to sample "any" for some residues
-        # users can have "X" in the CSSS.JSON but that will be converted
-        # internally below
-        if "X" in csss_dssp_regexes:
-            csss_dssp_regexes.remove("X")
-            csss_dssp_regexes.add(all_valid_ss_codes)
-            for _k, _v in csss_dict.items():
-                # X means any SS.
-                if "X" in _v:
-                    _v[all_valid_ss_codes] = _v.pop("X")
-
-        dssp_regexes = list(csss_dssp_regexes)
+        # the codes in the CSSS.JSON are matched with the codes the database
+        # "X" (any SS) is converted to all the valid codes.
+        dssp_regexes = []
 
     elif any((dloop, dhelix, dstrand)):
         dssp_regexes = []
@@ -634,6 +642,14 @@ def main(
 
     del db
 
+    if custom_sampling:
+        csss_dict = match_csss_to_database(csss_dict, get_dssp_codes(secondary))
+        dssp_regexes = get_csss_keys(csss_dict)
+
+    elif any_def_loops:
+        # loops, helices and strands are searched with the reduced codes
+        secondary = reduce_dssp_codes(secondary)
+
     if residue_tolerance is not None:
         _restol = str(residue_tolerance)[1:-1]
         log.info(S(f"Building with residue tolerances: {_restol}"))
@@ -654,9 +670,11 @@ def main(
     
     if long:
         csss_multi_dict = []  # list of csss_dict for each frag
+        csss_multi_first = []  # number of the first residue of each frag
         if custom_sampling:
             counter = 1
             for seq in LONG_FRAGMENTS:
+                csss_multi_first.append(counter)
                 temp_csss = {}
                 for res, _ in enumerate(seq):
                     temp_csss[str(res + 1)] = csss_dict[str(counter)]
@@ -687,9 +705,17 @@ def main(
                 )
             remove_empty_keys(SLICEDICT_XMERS)
             share_slices(SLICEDICT_XMERS, slice_cache)
+            if custom_sampling:
+                csss_multi_dict[idx] = remove_csss_without_fragments(
+                    csss_multi_dict[idx],
+                    seq,
+                    SLICEDICT_XMERS,
+                    residue_tolerance=residue_tolerance,
+                    first_residue=csss_multi_first[idx],
+                    )
             # updates user defined fragment sizes and probabilities to the
             # ones actually observed
-            _ = compress_xmer_to_key(xmer_probs_tmp, sorted(SLICEDICT_XMERS.keys()))  # noqa: E501
+            _ = fit_xmer_to_sizes(xmer_probs_tmp, SLICEDICT_XMERS.keys())
             XMERPROBS = _.probs
             
             GET_ADJ = get_adjacent_angles(
@@ -724,6 +750,8 @@ def main(
             sidechain_parameters=sidechain_parameters,
             sidechain_method=sidechain_method,  # goes back to kwards
             bgeo_strategy=bgeo_strategy,
+            energy_threshold_backbone=energy_threshold_backbone,
+            energy_threshold_sidechains=energy_threshold_sidechains,
             **kwargs,
             )
 
@@ -757,9 +785,16 @@ def main(
             )
 
         remove_empty_keys(SLICEDICT_XMERS)
+        if custom_sampling:
+            csss_dict = remove_csss_without_fragments(
+                csss_dict,
+                input_seq,
+                SLICEDICT_XMERS,
+                residue_tolerance=residue_tolerance,
+                )
         # updates user defined fragment sizes and probabilities
         # to the ones actually observed
-        _ = compress_xmer_to_key(xmer_probs_tmp, sorted(SLICEDICT_XMERS.keys()))  # noqa: E501
+        _ = fit_xmer_to_sizes(xmer_probs_tmp, SLICEDICT_XMERS.keys())
         XMERPROBS = _.probs
 
         GET_ADJ = get_adjacent_angles(
@@ -791,6 +826,8 @@ def main(
             sidechain_parameters=sidechain_parameters,
             sidechain_method=sidechain_method,  # goes back to kwards
             bgeo_strategy=bgeo_strategy,
+            energy_threshold_backbone=energy_threshold_backbone,
+            energy_threshold_sidechains=energy_threshold_sidechains,
             **kwargs,
             )
 
@@ -1823,7 +1860,9 @@ def get_adjacent_angles(
 
     csss : dict-like
         A dictionary containing probabilities of secondary structures per
-        amino acid residue position.
+        amino acid residue position. The first key layer are the residue
+        numbers (as strings, from "1") and the second key layer are the
+        secondary structure keys of `slice_dict`.
     
     residue_tolerance : dict-like
         A dictionary for possible residue tolerances to look for while sampling
@@ -1832,11 +1871,16 @@ def get_adjacent_angles(
     residue_tolerance = residue_tolerance or {}
     probs = fill_list(probs, 0, len(options))
 
-    # prepares helper lists
-    lss = []  # list of possible secondary structures in case `csss` is given
-    lssprobs = []  # list of possible ss probabilities in case `csss` is given
-    lssE, lssprobsE = lss.extend, lssprobs.extend
-    lssC, lssprobsC = lss.clear, lssprobs.clear
+    # in case `csss` is given, prepares for each residue the list of possible
+    # secondary structures and the list of their probabilities
+    csss_choices = {}
+    if csss:
+        for _resid, _ssprobs in csss.items():
+            _lssprobs = np.array(list(_ssprobs.values()), dtype=float)
+            csss_choices[str(_resid)] = (
+                list(_ssprobs.keys()),
+                _lssprobs / _lssprobs.sum(),
+                )
 
     def func(
             aidx,
@@ -1863,26 +1907,30 @@ def get_adjacent_angles(
         plen = len(primer_template)
         pt_sub = BRS(primer_template, residue_tolerance)
 
+        if csss:
+            # matches current residue
+            # to build with residue number in CSSS
+            cr_plus_1 = str(cr + 1)
+            try:
+                # possible secondary structures and their probabilities
+                # for the first residue of the fragment
+                lss, lssprobs = csss_choices[cr_plus_1]
+            except KeyError:
+                _emsg = f"Residue {cr_plus_1} is missing in the CSSS dictionary."  # noqa: E501
+                raise KeyError(_emsg) from None
+            # based on the probabilities,
+            # select a SS for residue in question
+            # the SS is selected once: if the database lacks the fragment
+            # with that SS, shorter fragments are searched with the same SS,
+            # otherwise the more common SS would be sampled more than asked
+            pcsss = RC(lss, p=lssprobs)
+
         while plen > 0:
             if next_residue == 'P':
                 pt_sub = f'{pt_sub}_P'
 
             try:
                 if csss:
-                    # matches current residue
-                    # to build with residue number in CSSS
-                    cr_plus_1 = str(cr + 1)
-                    # clear lists
-                    lssC()
-                    lssprobsC()
-                    # adds possible secondary structure for the residue
-                    # the first residue of the fragment
-                    lssE(csss[cr_plus_1].keys())
-                    # adds SS probabilities for the same residue
-                    lssprobsE(csss[cr_plus_1].values())
-                    # based on the probabilities,
-                    # select a SS for residue in question
-                    pcsss = RC(lss, p=lssprobs)
                     _slice = RC(slice_dict[plen][pt_sub][pcsss])
                 else:
                     _slice = RC(slice_dict[plen][pt_sub])
@@ -1908,6 +1956,11 @@ def get_adjacent_angles(
                 "If it does, it may mean no matches were found for fragment "
                 f"{_ori_template!r} down to the single residue."
                 )
+            if csss:
+                _emsg += (
+                    f" The fragment starts at residue {cr + 1} and was "
+                    f"searched with the secondary structure {pcsss!r}."
+                    )
             raise AssertionError(_emsg)
 
         if next_residue == 'P':
