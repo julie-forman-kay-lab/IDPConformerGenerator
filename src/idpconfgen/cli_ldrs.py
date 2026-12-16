@@ -14,14 +14,15 @@ from each folded region where they meet.
 N-IDRs, C-IDRs and next_seeker Linker-IDR halves longer than 150 residues
 are built in fragments of at most 150 residues, attached one to the next.
 
-Future Ideas
-------------
-- Implement CSSS on IDR tails/fragments.
+With `-csss`, the secondary structures of the IDR residues are sampled with
+the probabilities of a CSSS.JSON file, as in `idpconfgen build`. Residues
+are numbered from 1 along the whole sequence given in `-seq`.
 
 USAGE:
     $ idpconfgen ldrs -db torsions.json -seq sequence.fasta -fld folded.pdb
 """
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -63,7 +64,7 @@ from idpconfgen.components.sidechain_packing.faspr import (
     )
 from idpconfgen.components.xmer_probs import (
     add_xmer_arg,
-    compress_xmer_to_key,
+    fit_xmer_to_sizes,
     prepare_xmer_probs,
     )
 from idpconfgen.core.build_definitions import (
@@ -100,6 +101,7 @@ from idpconfgen.ldrs_helper import (
     linker_numbered,
     linker_reach,
     linker_stop,
+    long_idr_ranges,
     prepare_ccd_context,
     prune_duplicate_loops,
     psurgeon,
@@ -118,6 +120,7 @@ from idpconfgen.libs.libbuild import (
     init_confmasks,
     prepare_energy_function,
     prepare_slice_dict,
+    reduce_dssp_codes,
     share_slices,
     )
 from idpconfgen.libs.libcalc import (
@@ -129,6 +132,16 @@ from idpconfgen.libs.libcalc import (
     place_sidechain_template,
     rotate_coordinates_Q_njit,
     rrd10_njit,
+    )
+from idpconfgen.libs.libcsss import (
+    assign_csss_to_chains,
+    get_csss_keys,
+    get_dssp_codes,
+    normalize_csss,
+    prepare_csss_of_regions,
+    read_csss_of_chains,
+    remove_csss_without_fragments,
+    select_csss,
     )
 from idpconfgen.libs.libfilter import aligndb
 from idpconfgen.libs.libhigherlevel import bgeo_reduce
@@ -323,6 +336,27 @@ libcli.add_argument_duser(ap)
 #########################################
 
 ap.add_argument(
+    '-csss',
+    '--custom-sampling',
+    help=(
+        'Input .JSON file for probabilistic CSSS of the IDRs. '
+        'Will use DSSP codes in this .JSON instead of --dhelix, --dstrand, '
+        '--dany. Requires --dloop-off. CSSS.JSON file is as created by the '
+        '`idpconfgen csssconv` or `idpconfgen makecsss` command. '
+        'Residues are numbered from 1 along the whole sequence given in '
+        '`-seq`, also the folded residues, which are not used. IDR '
+        'residues that are not in the file sample any secondary structure. '
+        'For chains with different sequences, give the residues of each '
+        'chain under the chain ID it has in the template, as in '
+        '{"A": {"1": {"H": 1.0}}, "B": {"7": {"L": 1.0}}}: `makecsss` and '
+        '`csssconv` write such files with their `--chain` options. '
+        'See `idpconfgen build -h` for how the codes are sampled from '
+        'databases of reduced or DSSP secondary structure codes.'
+        ),
+    default=None,
+    )
+
+ap.add_argument(
     '-fld',
     '--folded-structure',
     help=(
@@ -510,6 +544,7 @@ def main(
         dhelix=False,
         duser=False,
         dany=False,
+        custom_sampling=None,
         func=None,
         forcefield=FFDEFAULT,
         bgeo_strategy=bgeo_strategies_default,
@@ -556,14 +591,16 @@ def main(
     # ensuring some parameters do not overlap
     dloop = not dloop_off
     any_def_loops = any((dloop, dhelix, dstrand))
-    non_overlapping_parameters = (any_def_loops, dany, duser)
+    non_overlapping_parameters = (any_def_loops, dany, duser, bool(custom_sampling))  # noqa: E501
     _sum = sum(map(bool, non_overlapping_parameters))
 
     if _sum > 1:
         emsg = (
-            'Note (dloop, dstrand, dhelix), dany, and duser '
-            'are mutually exclusive.'
+            'Note (dloop, dstrand, dhelix), dany, duser, and '
+            'custom_sampling are mutually exclusive.'
             )
+        if custom_sampling and dloop and not any((dhelix, dstrand, dany, duser)):  # noqa: E501
+            emsg += ' Add `--dloop-off` to use `-csss`.'
         raise ValueError(emsg)
     elif _sum < 1:
         raise ValueError("Give at least one sampling option.")
@@ -627,15 +664,32 @@ def main(
     # 1) Sampling loops and/or helix and/or strands, where the found fragments
     #    are all of the same secondary structure
     # 2) sample "any". Disregards any secondary structure annotated
-    # 3) custom sample given by the user (CURRENTLY NOT IN LDRS)
+    # 3) custom sample given by the user
     # 4) advanced sampling
     #
     # The following if/else block creates the needed variables according to each
     # scenario.
 
+    # with CSSS, the secondary structures of each chain: `None` for the
+    # file without chains, see `read_csss_of_chains`
+    csss_of_chains = None
+
     if dany:
         # will sample the database disregarding the SS annotation
         dssp_regexes = [all_valid_ss_codes]
+
+    elif custom_sampling:
+        # the file is checked here, before reading the template and the
+        # database, so that a wrong file is reported right away
+        csss_of_chains = {
+            chain: normalize_csss(csss)
+            for chain, csss in read_csss_of_chains(custom_sampling).items()
+            }
+
+        # the DSSP regexes are known only after reading the database:
+        # the codes in the CSSS.JSON are matched with the codes the database
+        # has, for the IDRs of each chain
+        dssp_regexes = []
 
     elif any((dloop, dhelix, dstrand)):
         dssp_regexes = []
@@ -729,13 +783,25 @@ def main(
     
     if len(skipped_chains) == 0:
         skipped_chains = None
+
+    if custom_sampling:
+        csss_of_chains = assign_csss_to_chains(
+            csss_of_chains,
+            {
+                chain: list(input_seq.values())[fld_chainseq[chain][1]]
+                for chain in fld_chainseq
+                },
+            template_chains=unique_chains,
+            )
+
     DISORDER_BOUNDS = {}
     DISORDER_CASES = {}
     rama_reference = None
     # the database is read once and the sampling tables of an IDR sequence
     # are prepared once, for all the chains
     primary = None
-    slice_cache = {}
+    # the slices found, for each set of secondary structures searched
+    slice_caches = {}
     prepared = {}
     ENERGYLOGSAVER.start(output_folder.joinpath(energy_log))
     for chain_number, chain in enumerate(fld_chainseq):
@@ -769,6 +835,8 @@ def main(
                 disordered_res.append(i)
 
         DISORDER_SEQS = []
+        # the number in `in_seq` of the first residue of each DISORDER_SEQS
+        disorder_firsts = []
         try:
             DISORDER_BOUNDS[chain] = consecutive_grouper(disordered_res)
         except IndexError:
@@ -788,15 +856,19 @@ def main(
             # disordered bits (need 2 extra residues at the beginning or end)
             if lower == 0:
                 dis_seq = in_seq[lower: upper + 2]
+                dis_first = lower + 1
                 DISORDER_CASES[chain].append(disorder_cases[0])
             elif upper == len(in_seq):
                 dis_seq = in_seq[lower - 2: upper]
+                dis_first = lower - 1
                 DISORDER_CASES[chain].append(disorder_cases[2])
             else:
                 dis_seq = in_seq[lower - 2: upper + 2]
+                dis_first = lower - 1
                 DISORDER_CASES[chain].append(disorder_cases[1])
 
             DISORDER_SEQS.append(dis_seq)
+            disorder_firsts.append(dis_first)
 
         log.info(S('done'))
 
@@ -821,6 +893,31 @@ def main(
                 _, ANGLES, secondary, primary = aligndb(db)
 
             del db
+
+            if any_def_loops:
+                # loops, helices and strands are searched with the reduced
+                # codes
+                secondary = reduce_dssp_codes(secondary)
+
+        # with CSSS, the secondary structures of the residues of each IDR
+        # (numbered from 1 in the DISORDER_SEQS) and the keys to search
+        # them in the database
+        disorder_csss = [None] * len(DISORDER_SEQS)
+        if custom_sampling:
+            disorder_csss = prepare_csss_of_regions(
+                csss_of_chains.get(chain),
+                [
+                    (first, first + len(seq) - 1)
+                    for first, seq in zip(disorder_firsts, DISORDER_SEQS)
+                    ],
+                len(in_seq),
+                get_dssp_codes(secondary),
+                )
+            dssp_regexes = sorted(set(
+                key
+                for csss in disorder_csss
+                for key in get_csss_keys(csss)
+                ))
 
         if residue_tolerance is not None:
             _restol = str(residue_tolerance)[1:-1]
@@ -857,7 +954,8 @@ def main(
 
         add_sampling = partial(
             _add_sampling,
-            cache=slice_cache,
+            # with CSSS the chains can search different secondary structures
+            cache=slice_caches.setdefault(tuple(dssp_regexes), {}),
             prepared=prepared,
             primary=primary,
             secondary=secondary,
@@ -876,7 +974,8 @@ def main(
             **kwargs,
             )
 
-        for seq, case in zip(DISORDER_SEQS, DISORDER_CASES[chain]):
+        for index, seq in enumerate(DISORDER_SEQS):
+            case = DISORDER_CASES[chain][index]
             # IDRs built in fragments only use the tables of their
             # fragments: N-IDRs, C-IDRs and next_seeker Linker-IDRs longer
             # than LONG_IDR_FRAGMENT
@@ -890,7 +989,11 @@ def main(
                 XMERPROBS.append(None)
                 GET_ADJ.append(None)
             else:
-                add_sampling(seq)
+                add_sampling(
+                    seq,
+                    csss=disorder_csss[index],
+                    first_residue=disorder_firsts[index],
+                    )
 
         # get sidechain dedicated parameters
         sidechain_parameters = \
@@ -1007,8 +1110,20 @@ def main(
 
                 # the halves of long Linker-IDRs are built in fragments;
                 # the joined loops are checked whole
-                fragments_C = long_fragments(seq, disorder_cases[2], 2)
-                fragments_N = long_fragments(seq, disorder_cases[0], 2)
+                fragments_C = long_fragments(
+                    seq,
+                    disorder_cases[2],
+                    2,
+                    csss=disorder_csss[index],
+                    first_residue=disorder_firsts[index],
+                    )
+                fragments_N = long_fragments(
+                    seq,
+                    disorder_cases[0],
+                    2,
+                    csss=disorder_csss[index],
+                    first_residue=disorder_firsts[index],
+                    )
                 populate_globals(
                     input_seq=seq,
                     bgeo_strategy=bgeo_strategy,
@@ -1089,7 +1204,12 @@ def main(
                 fld_coords = np.array([fld_Cxyz, fld_Nxyz, fld_CAxyz])
 
                 # IDRs longer than LONG_IDR_FRAGMENT are built in fragments
-                fragments = long_fragments(seq, case)
+                fragments = long_fragments(
+                    seq,
+                    case,
+                    csss=disorder_csss[index],
+                    first_residue=disorder_firsts[index],
+                    )
                 if fragments is None:
                     populate_globals(
                         input_seq=seq,
@@ -2443,6 +2563,8 @@ def _add_sampling(
         bgeo_strategy,
         ncores,
         prepared=None,
+        csss=None,
+        first_residue=1,
         ):
     """
     Prepare the database slices to sample `seq` from.
@@ -2453,20 +2575,38 @@ def _add_sampling(
     between calls with the same search options, the database is searched
     once per sequence: the chains of a homo-oligomer use the same tables.
 
+    Parameters
+    ----------
+    csss : dict, optional
+        For custom secondary structure sampling, the probabilities of the
+        secondary structures of each residue of `seq`, numbered from 1,
+        with the keys of `dssp_regexes`: see
+        :func:`idpconfgen.libs.libcsss.prepare_csss_of_regions`. A
+        sequence is prepared once for each different `csss`.
+
+    first_residue : int, optional
+        The number of the first residue of `seq` in the whole sequence of
+        the chain, to tell the residues in the messages about `csss`.
+
     Returns
     -------
     int
         The index of the new entries (the `index` of
         :func:`conformer_generator`).
     """
-    if prepared is not None and seq in prepared:
+    key = seq
+    if csss:
+        key = (seq, tuple(dssp_regexes), json.dumps(csss, sort_keys=True))
+
+    if prepared is not None and key in prepared:
         log.info(S(f"Using the database slices prepared for sequence: {seq}"))
-        slices, probs, get_adj = prepared[seq]
+        slices, probs, get_adj = prepared[key]
     else:
         log.info(S(f"Preparing database for sequence: {seq}"))
         slices = prepare_slice_dict(
             primary,
             seq,
+            csss=bool(csss),
             dssp_regexes=dssp_regexes,
             secondary=secondary,
             mers_size=xmer_probs.sizes,
@@ -2475,9 +2615,17 @@ def _add_sampling(
             )
         remove_empty_keys(slices)
         share_slices(slices, cache)
+        if csss:
+            csss = remove_csss_without_fragments(
+                csss,
+                seq,
+                slices,
+                residue_tolerance=residue_tolerance,
+                first_residue=first_residue,
+                )
         # updates user defined fragment sizes and probabilities to the ones
         # actually observed
-        probs = compress_xmer_to_key(xmer_probs, sorted(slices.keys())).probs
+        probs = fit_xmer_to_sizes(xmer_probs, slices.keys()).probs
         get_adj = get_adjacent_angles(
             sorted(slices.keys()),
             probs,
@@ -2485,11 +2633,11 @@ def _add_sampling(
             ANGLES,
             bgeo_strategy,
             slices,
-            csss=None,
+            csss=csss or None,
             residue_tolerance=residue_tolerance,
             )
         if prepared is not None:
-            prepared[seq] = (slices, probs, get_adj)
+            prepared[key] = (slices, probs, get_adj)
         log.info(S("done"))
     SLICEDICT_XMERS.append(slices)
     XMERPROBS.append(probs)
@@ -2510,7 +2658,16 @@ def _half_seeds(random_seed, round_number, side, workers):
     return list(range(first, first + workers))
 
 
-def _long_fragments(seq, case, extra=0, *, add_sampling, **globals_kwargs):
+def _long_fragments(
+        seq,
+        case,
+        extra=0,
+        *,
+        add_sampling,
+        csss=None,
+        first_residue=1,
+        **globals_kwargs,
+        ):
     """
     Prepare the fragments of an IDR longer than ``LONG_IDR_FRAGMENT``.
 
@@ -2529,6 +2686,15 @@ def _long_fragments(seq, case, extra=0, *, add_sampling, **globals_kwargs):
     add_sampling : callable
         :func:`_add_sampling` with the database arguments.
 
+    csss : dict, optional
+        The secondary structures of the residues of `seq` for custom
+        secondary structure sampling (see :func:`_add_sampling`). Each
+        fragment is given those of its residues.
+
+    first_residue : int, optional
+        The number of the first residue of `seq` in the whole sequence of
+        the chain.
+
     globals_kwargs
         Arguments of :func:`populate_globals` but `input_seq`.
 
@@ -2546,9 +2712,14 @@ def _long_fragments(seq, case, extra=0, *, add_sampling, **globals_kwargs):
         f'Building the {len(seq) - 2 - extra} IDR residues of {seq} in '
         f'{len(parts)} fragments of at most {LONG_IDR_FRAGMENT} residues.'
         ))
+    ranges = long_idr_ranges(len(seq), case, extra=extra)
     fragments = []
-    for part in parts:
-        key = add_sampling(part)
+    for part, (start, stop) in zip(parts, ranges):
+        key = add_sampling(
+            part,
+            csss=select_csss(csss, start + 1, stop) if csss else None,
+            first_residue=first_residue + start,
+            )
         _store_fragment_globals(key, input_seq=part, **globals_kwargs)
         fragments.append((part, key))
     return fragments
