@@ -91,6 +91,14 @@ structures on a per residue basis::
 For simplicity, secondary structures from CheSPI and δ2D are grouped into L/H/E as defined by idpconfgen.
 If you do not want this grouping feature, please build the database above without :code:`-rd` 
 and run :code:`csssconv` with :code:`--full` to avoid grouping. 
+Each DSSP code in the CSSS.JSON file will then sample the fragments of the database with that same code,
+while L, H, and E sample the loops, helices, and strands as grouped by idpconfgen
+(without the codes that the residue has by themselves in the CSSS.JSON file).
+With :code:`--full`, the coil predicted by δ2D is written as L, to sample it from all the loops
+but polyproline II (P), which δ2D predicts separately.
+A CSSS.JSON file made with :code:`--full` can also be used with a database built with :code:`-rd`,
+in which case its DSSP codes are sampled as L, H, or E.
+Residues that are not in the CSSS.JSON file, or that have :code:`X`, sample any secondary structure.
 To build with the CSSS file, :code:`-csss` would have to point to the CSSS.JSON file::
 
     idpconfgen build -db idpconfgen_database.json -seq EGAAGAASS -nc 10 -csss csss_ex.json --dloop-off -n
