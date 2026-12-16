@@ -1,4 +1,5 @@
 """Test the Linker-IDR loop-closure options of cli_ldrs."""
+import json
 import math
 import os
 import time
@@ -7,15 +8,18 @@ import numpy as np
 import pytest
 
 from idpconfgen import cli_ldrs
-from idpconfgen.core.exceptions import IDPConfGenException
+from idpconfgen.core.exceptions import CSSSError, IDPConfGenException
 from idpconfgen.ldrs_helper import (
     find_junctions,
     half_backbone,
     junction_runs,
+    long_idr_ranges,
     prepare_ccd_context,
     split_long_idr,
     )
 from idpconfgen.libs import libccd
+from idpconfgen.libs.libcalc import calc_torsion_angles
+from idpconfgen.libs.libio import extract_from_tar
 from idpconfgen.libs.libstructure import (
     Structure,
     col_name,
@@ -23,7 +27,7 @@ from idpconfgen.libs.libstructure import (
     cols_coords,
     )
 
-from .tcommons import data_folder
+from .tcommons import data_folder, idp_db_test
 
 
 BASE = '-db db.json -seq EGAAGAASS -fld fld.pdb'
@@ -553,6 +557,269 @@ def test_add_sampling_prepares_a_sequence_once(monkeypatch):
     del options['prepared']
     cli_ldrs._add_sampling('AAA', **options)
     assert searched == ['AAA', 'AGA', 'AAA']
+
+
+def test_csss_argument():
+    """Test the CSSS file is given as in `build`."""
+    args = vars(cli_ldrs.ap.parse_args(BASE.split()))
+    assert args['custom_sampling'] is None
+    for flag in ('-csss', '--custom-sampling'):
+        cmd = f'{BASE} --dloop-off {flag} csss.json'
+        args = vars(cli_ldrs.ap.parse_args(cmd.split()))
+        assert args['custom_sampling'] == 'csss.json'
+
+
+@pytest.mark.parametrize(
+    'options,dloop_off_hint',
+    [
+        ({}, True),
+        ({'dhelix': True}, False),
+        ({'dloop_off': True, 'dany': True}, False),
+        ({'dloop_off': True, 'duser': ['L+']}, False),
+        ],
+    )
+def test_main_csss_is_a_sampling_option(tmp_path, options, dloop_off_hint):
+    """Test CSSS cannot be given with the other sampling options."""
+    with pytest.raises(ValueError) as err:
+        cli_ldrs.main(
+            'seq.fasta',
+            'db.json',
+            folded_structure='f.pdb',
+            custom_sampling='csss.json',
+            output_folder=tmp_path,
+            **options,
+            )
+    assert 'custom_sampling are mutually exclusive' in str(err.value)
+    assert ('Add `--dloop-off` to use `-csss`' in str(err.value)) is dloop_off_hint  # noqa: E501
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    'content,message',
+    [
+        ({'5': {'C': 1.0}}, "'C', which is not a secondary structure code"),
+        ({'A': {'5': {'H': -1.0}}}, "chain 'A': residue 5, code 'H'"),
+        ],
+    )
+def test_main_csss_wrong_file(tmp_path, content, message):
+    """Test a wrong CSSS file stops `main` before it reads the template."""
+    path = tmp_path / 'csss.json'
+    path.write_text(json.dumps(content))
+    with pytest.raises(CSSSError) as err:
+        cli_ldrs.main(
+            'MAAGS',
+            'no_database.json',
+            folded_structure='no_template.pdb',
+            custom_sampling=path,
+            dloop_off=True,
+            output_folder=tmp_path / 'out',
+            )
+    assert message in str(err.value)
+
+
+def test_main_csss(tmp_path):
+    """
+    Test IDRs are built on a template with CSSS.
+
+    EXPL_A has the residues 4 to 19 of the sequence: an N-IDR of 3
+    residues and a C-IDR of 8 residues are built, each with the two
+    folded residues next to it. Helix is asked for residues 21 to 26.
+    """
+    db_path = extract_from_tar(idp_db_test, ext='.json', output=tmp_path)[0]
+    seq = 'MSE' + 'AYIAKQRQISFVKSHF' + 'GSEEAAKK'
+    csss = {str(i): {'H': 1.0} for i in range(21, 27)}
+    # residues of the folded domain and after the end of the sequence
+    csss.update({'10': {'E': 1.0}, '40': {'H': 1.0}})
+    csss_path = tmp_path / 'csss.json'
+    csss_path.write_text(json.dumps(csss))
+    folder = tmp_path / 'ldrs'
+    cli_ldrs.main(
+        seq,
+        db_path,
+        folded_structure=str(data_folder / 'EXPL_A.pdb'),
+        custom_sampling=csss_path,
+        dloop_off=True,
+        nconfs=2,
+        ncores=1,
+        disable_sidechains=True,
+        output_folder=folder,
+        )
+    log = (folder / '.idpconfgen_ldrs.log').read_text()
+    assert 'Using the CSSS file for residue(s) 21-26.' in log
+    assert 'Residue(s) 1-5, 18-20, 27 are not in the CSSS file' in log
+    assert 'Residue(s) 10 of the CSSS file are not built' in log
+    assert 'WARNING: the CSSS file has residue(s) 40' in log
+
+    files = sorted(folder.glob('conformer_*.pdb'))
+    assert len(files) == 2
+    helix = []
+    for path in files:
+        structure = Structure(path)
+        structure.build()
+        rows = structure.data_array
+        resseq = rows[:, col_resSeq].astype(int)
+        assert sorted(set(resseq)) == list(range(1, len(seq) + 1))
+        backbone = rows[np.isin(rows[:, col_name], ('N', 'CA', 'C'))]
+        torsions = np.degrees(calc_torsion_angles(
+            backbone[:, cols_coords].astype(float),
+            ))
+        # psi of residue i is torsions[3 * (i - 1)], phi of residue i is
+        # torsions[3 * (i - 1) - 1]; residues 22 to 25
+        for i in range(22, 26):
+            phi, psi = torsions[3 * (i - 1) - 1], torsions[3 * (i - 1)]
+            helix.append(-100 <= phi <= -30 and -80 <= psi <= -5)
+    assert sum(helix) >= len(helix) / 2
+
+
+def _csss_sampling_options(monkeypatch, searched, samplers):
+    """Options of `_add_sampling` on a database made by hand."""
+    from idpconfgen.components.xmer_probs import prepare_xmer_probs
+
+    def fake_slices(primary, seq, csss=False, dssp_regexes=None, **kwargs):
+        searched.append((seq, csss, tuple(dssp_regexes)))
+        # all the residues have helix fragments, only A has strand ones
+        return {
+            1: {
+                aa: {'H': [slice(0, 1)], 'E': [slice(1, 2)] * (aa == 'A')}
+                for aa in set(seq)
+                },
+            }
+
+    def fake_get_adjacent_angles(*args, csss=None, **kwargs):
+        samplers.append(csss)
+        return object()
+
+    monkeypatch.setattr(cli_ldrs, 'prepare_slice_dict', fake_slices)
+    monkeypatch.setattr(cli_ldrs, 'get_adjacent_angles', fake_get_adjacent_angles)  # noqa: E501
+    for name in ('SLICEDICT_XMERS', 'XMERPROBS', 'GET_ADJ'):
+        monkeypatch.setattr(cli_ldrs, name, [])
+    return dict(
+        cache={},
+        prepared={},
+        primary='AG',
+        secondary='HE',
+        dssp_regexes=['E', 'H'],
+        xmer_probs=prepare_xmer_probs(None),
+        residue_tolerance=None,
+        bgeo_strategy='fixed',
+        ncores=1,
+        )
+
+
+def test_add_sampling_csss(monkeypatch):
+    """Test the sampler of an IDR is prepared with its CSSS."""
+    searched, samplers = [], []
+    options = _csss_sampling_options(monkeypatch, searched, samplers)
+    csss = {
+        '1': {'H': 0.5, 'E': 0.5},
+        '2': {'H': 0.5, 'E': 0.5},
+        '3': {'E': 1.0},
+        }
+    assert cli_ldrs._add_sampling('AGA', csss=csss, first_residue=7, **options) == 0  # noqa: E501
+    # the slices are searched by secondary structure
+    assert searched == [('AGA', True, ('E', 'H'))]
+    # the database has no G in a strand: its probability goes to the helix
+    assert samplers == [{
+        '1': {'H': 0.5, 'E': 0.5},
+        '2': {'H': 1.0},
+        '3': {'E': 1.0},
+        }]
+    # the CSSS given is not changed
+    assert csss['2'] == {'H': 0.5, 'E': 0.5}
+
+    # without CSSS, as before
+    assert cli_ldrs._add_sampling('AGA', **options) == 1
+    assert searched[-1] == ('AGA', False, ('E', 'H'))
+    assert samplers[-1] is None
+
+
+def test_add_sampling_csss_no_fragments(monkeypatch):
+    """Test the residue is told with its number in the whole sequence."""
+    options = _csss_sampling_options(monkeypatch, [], [])
+    csss = {'1': {'H': 1.0}, '2': {'E': 1.0}, '3': {'E': 1.0}}
+    with pytest.raises(CSSSError) as err:
+        cli_ldrs._add_sampling('AGA', csss=csss, first_residue=7, **options)
+    assert 'The database has no G' in str(err.value)
+    assert 'residue 8' in str(err.value)
+
+
+def test_add_sampling_csss_prepares_once(monkeypatch):
+    """Test a sequence is prepared once for each different CSSS."""
+    searched, samplers = [], []
+    options = _csss_sampling_options(monkeypatch, searched, samplers)
+    helix = {str(i): {'H': 1.0} for i in range(1, 4)}
+    mixed = {str(i): {'H': 0.5, 'E': 0.5} for i in range(1, 4)}
+    add = cli_ldrs._add_sampling
+    assert add('AAA', csss=helix, first_residue=1, **options) == 0
+    # the same residues of another chain, also if elsewhere in its sequence
+    assert add('AAA', csss=dict(helix), first_residue=40, **options) == 1
+    assert add('AAA', csss=mixed, **options) == 2
+    assert add('AAA', **options) == 3
+    assert add('AAA', csss=mixed, **options) == 4
+    assert [s[1] for s in searched] == [True, True, False]
+    assert cli_ldrs.GET_ADJ[0] is cli_ldrs.GET_ADJ[1]
+    assert cli_ldrs.GET_ADJ[2] is cli_ldrs.GET_ADJ[4]
+    assert len(set(map(id, cli_ldrs.GET_ADJ))) == 3
+    # other secondary structures searched: prepared again
+    options['dssp_regexes'] = ['H']
+    add('AAA', csss=helix, **options)
+    assert len(searched) == 4
+
+
+@pytest.mark.parametrize('case', ['N-IDR', 'C-IDR'])
+@pytest.mark.parametrize('extra', [0, 2])
+def test_long_fragments_csss(monkeypatch, case, extra):
+    """Test each fragment of a long IDR has the CSSS of its residues."""
+    monkeypatch.setattr(cli_ldrs, '_store_fragment_globals', lambda *a, **k: None)  # noqa: E501
+    seq = ''.join('ACDEFGHIKLMNPQRSTVWY'[i * 7 % 20] for i in range(331 + extra))  # noqa: E501
+    # each residue of the IDR has a probability of its own
+    csss = {
+        str(i): {'H': i / 1000, 'L': 1 - i / 1000}
+        for i in range(1, len(seq) + 1)
+        }
+    first_residue = 26
+    added = []
+
+    def add_sampling(part, csss=None, first_residue=1):
+        added.append((part, csss, first_residue))
+        return len(added) - 1
+
+    fragments = cli_ldrs._long_fragments(
+        seq,
+        case,
+        extra,
+        add_sampling=add_sampling,
+        csss=csss,
+        first_residue=first_residue,
+        )
+    parts = split_long_idr(seq, case, extra=extra)
+    assert len(parts) == 3
+    assert fragments == [(part, k) for k, part in enumerate(parts)]
+    assert [a[0] for a in added] == parts
+    for part, part_csss, part_first in added:
+        start = part_first - first_residue
+        assert seq[start:start + len(part)] == part
+        assert list(part_csss) == [str(i) for i in range(1, len(part) + 1)]
+        for k in range(1, len(part) + 1):
+            assert part_csss[str(k)] == csss[str(start + k)]
+    assert [a[2] - first_residue for a in added] == [
+        start for start, _stop in long_idr_ranges(len(seq), case, extra=extra)
+        ]
+
+    # without CSSS
+    added.clear()
+    cli_ldrs._long_fragments(seq, case, extra, add_sampling=add_sampling)
+    assert [a[1] for a in added] == [None, None, None]
+
+    # an IDR built in one piece has no fragments
+    short = cli_ldrs._long_fragments(
+        seq[:100],
+        case,
+        extra,
+        add_sampling=add_sampling,
+        csss=csss,
+        )
+    assert short is None
 
 
 def test_populate_globals_reads_bgeo_library_once(monkeypatch):

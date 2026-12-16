@@ -1,4 +1,5 @@
 """Test LDRS helpers."""
+import math
 import os
 from itertools import islice, product
 
@@ -32,6 +33,7 @@ from idpconfgen.ldrs_helper import (
     linker_numbered,
     linker_reach,
     linker_stop,
+    long_idr_ranges,
     next_seeker,
     packing_context,
     prepare_ccd_context,
@@ -858,6 +860,39 @@ def test_split_long_idr_linker(case):
     else:
         assert fragments[0].endswith('RL') and fragments[1].startswith('QK')
         assert fragments[1][:-2] + fragments[0] == seq
+
+
+@pytest.mark.parametrize('case', ['N-IDR', 'C-IDR'])
+@pytest.mark.parametrize('extra', [0, 2])
+@pytest.mark.parametrize('n_idr', [1, 7, 150, 151, 299, 300, 301, 452, 613])
+def test_long_idr_ranges(case, extra, n_idr):
+    """Test the ranges tell where each fragment is in the IDR."""
+    seq = ''.join('ACDEFGHIKLMNPQRSTVWY'[i * 7 % 20] for i in range(n_idr + 2 + extra))  # noqa: E501
+    fragments = split_long_idr(seq, case, extra=extra)
+    ranges = long_idr_ranges(len(seq), case, extra=extra)
+    assert [seq[start:stop] for start, stop in ranges] == fragments
+    assert len(ranges) == max(1, math.ceil(n_idr / 150))
+    # the fragments cover the IDR, each sharing two residues with the one
+    # built before it
+    covered = sorted(i for start, stop in ranges for i in range(start, stop))
+    assert sorted(set(covered)) == list(range(len(seq)))
+    assert len(covered) == len(seq) + 2 * (len(ranges) - 1)
+    if case == 'C-IDR':
+        assert ranges[0][0] == 0 and ranges[-1][1] == len(seq)
+        for (_, stop), (start, _) in zip(ranges, ranges[1:]):
+            assert start == stop - 2
+    else:
+        assert ranges[0][1] == len(seq) and ranges[-1][0] == 0
+        for (start, _), (_, stop) in zip(ranges, ranges[1:]):
+            assert stop == start + 2
+
+
+def test_long_idr_ranges_size():
+    """Test the size of the fragments can be given."""
+    assert long_idr_ranges(12, 'C-IDR', size=5) == [(0, 7), (5, 12)]
+    assert long_idr_ranges(12, 'N-IDR', size=5) == [(5, 12), (0, 7)]
+    assert long_idr_ranges(14, 'C-IDR', size=5, extra=2) == [(0, 7), (5, 14)]
+    assert long_idr_ranges(14, 'N-IDR', size=5, extra=2) == [(7, 14), (0, 9)]
 
 
 def _chain_rows(expl_rows, first, last):
