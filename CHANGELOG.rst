@@ -9,6 +9,11 @@ While in version ``0``, minor and patch upgrades converge in the ``patch`` numbe
 Changelog
 =========
 
+* Added ``-csss`` to ``ldrs``. Custom secondary structure sampling for the IDRs built on a folded template (N-IDRs, C-IDRs and Linker-IDRs).
+* ``makecsss`` and ``csssconv`` write csss.json files for multichain proteins for ``ldrs -csss``.
+* Fixed ``build`` and ``ldrs`` for ``-xp`` without the fragment size 1.
+* ``cli_build.main`` called from Python has the energy thresholds of the command-line (100 and 250).
+
 v0.10.2 (2026-11-13)
 ------------------------------------------------------------
 
