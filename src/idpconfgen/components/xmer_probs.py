@@ -93,7 +93,9 @@ Use "#" to comment lines. If you don't provide any value, the default
  10/(10+90) and 90/(10+90) percent. If a Proline residue follows the fragment
  being built, the extra Proline angles will also be consider regardless
  of the selected fragment size. Fragment sizes will be ignored if no matches are
- found in the database and the probabilities renormalized."""
+ found in the database and the probabilities renormalized. If the fragment size
+ 1 is not given, single residues are still used where no matches are found for
+ the given sizes."""
 
 xmer_probs_args = ['-xp', '--xmer-probs']
 xmer_probs_kwargs = {
@@ -132,3 +134,37 @@ def compress_xmer_to_key(xmobj, klist):
     """Compress a given XmerProbs object according to a key-size list."""
     blist = list(map(partial(contains, klist), xmobj.sizes))
     return compress_xmer_to_bool(xmobj, blist)
+
+
+def fit_xmer_to_sizes(xmobj, sizes):
+    """
+    Give the selection probabilities of the fragment sizes found.
+
+    The builder selects among `sizes`, the fragment sizes that have
+    fragments in the database. These may lack some of the sizes of
+    `xmobj`, and may have others: the single residues are always
+    searched, to use when the larger fragments are not found.
+
+    Parameters
+    ----------
+    xmobj : XmerProbs
+        The fragment sizes and probabilities requested.
+
+    sizes : iterable of int
+        The fragment sizes found in the database.
+
+    Returns
+    -------
+    XmerProbs
+        The sorted `sizes` and their probabilities, in the same order.
+        The sizes that are not in `xmobj` have probability 0. If none of
+        the sizes is in `xmobj`, they have equal probabilities.
+    """
+    requested = dict(zip(xmobj.sizes, xmobj.probs))
+    sizes = sorted(sizes)
+    probs = [requested.get(size, 0) for size in sizes]
+    if not sum(probs) > 0:
+        probs = [1] * len(sizes)
+    _ = make_xmerprobs(sizes, probs)
+    logxmerprobs(_, title='corrected fragment selection probabilities')
+    return _
