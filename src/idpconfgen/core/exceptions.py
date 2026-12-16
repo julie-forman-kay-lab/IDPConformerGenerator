@@ -140,6 +140,12 @@ class DSSPExecutionError(IDPConfGenException):
     errmsg = 'Error while running DSSP: {}'
 
 
+class CSSSError(IDPConfGenException):
+    """Raise when the input for custom secondary structure sampling is bad."""
+
+    errmsg = '{}'
+
+
 class ParserNotFoundError(IDPConfGenException):
     """Raise when parser for PDB/CIF file is not found."""
 
