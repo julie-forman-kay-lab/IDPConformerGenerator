@@ -12,7 +12,9 @@ jobs:
     runs-on: ${{ matrix.platform }}
     strategy:
       matrix:
-        platform: [ubuntu-latest, macos-latest]
+        # ubuntu-latest (Ubuntu 26.04) does not have Python 3.8 and 3.9;
+        # ubuntu-24.04 is the newest runner image that has them
+        platform: [ubuntu-24.04, macos-latest]
         python-version: [3.8, 3.9]
 
     steps:
