@@ -129,7 +129,11 @@ like to edit a pre-existing CSSS.JSON, or create a new file. Here's an example f
 custom CSSS.JSON file that samples only helices for residues 15-25 of the unfolded state of the drkN SH3 domain
 and loops for everything else::
 
-    idpconfgen makecsss -cp 1-14 L 1.0|15-25 H 1.0|26-59 L 1.0 -o cust_csss_drk.json
+    idpconfgen makecsss -cp '1-14 L 1.0|15-25 H 1.0|26-59 L 1.0' -o cust_csss_drk.json
+
+Secondary structures are given by their DSSP codes (:code:`-` stands for the blank code),
+by :code:`L` for loops, or by :code:`X` for any secondary structure.
+Residues that are not in the CSSS.JSON file sample any secondary structure.
 
 If chemical shift files are readily available, consider using CheSPI or δ2D to generate the CSSS.JSON.
 δ2D predictions have been included in the :code:`example/drksh3_ex_resources` folder as :code:`drk_d2D.txt`.
@@ -168,7 +172,7 @@ from lowest to highest, the second specifying their relative probabilities. We h
         -seq drksh3.fasta \
         -nc 100 \
         -xp customFragments.txt \
-        -csss csss_drk_d2D.txt \
+        -csss csss_drk_d2D.json \
         --dloop-off \
         -et 'pairs' \
         -of ./drk_fragN_CSSSd2D_nosub \
@@ -190,7 +194,8 @@ substitution matrix::
         -n
 
 Please note for the above run, we are sampling the torsion angle database disregarding secondary structure
-with the :code:`--dany` flag.
+with the :code:`--dany` flag. Residue tolerance maps can also be used together with :code:`-csss`
+(instead of :code:`--dany`) to sample from more fragments of each secondary structure.
 
 Hopefully this more in-depth realistic example with the unfolded state of the drkN SH3 domain has provided you with the utilities and usage examples
 to explore IPDConfGen more with your custom protein systems.

@@ -2564,25 +2564,48 @@ def split_long_idr(seq, case, size=LONG_IDR_FRAGMENT, extra=0):
         first fragment holds the two folded residues, and each fragment
         shares two residues with the one built before it.
     """
-    n_idr = len(seq) - 2 - extra
+    ranges = long_idr_ranges(len(seq), case, size=size, extra=extra)
+    return [seq[start:stop] for start, stop in ranges]
+
+
+def long_idr_ranges(nres, case, size=LONG_IDR_FRAGMENT, extra=0):
+    """
+    Give where the fragments of :func:`split_long_idr` are in the IDR.
+
+    Parameters
+    ----------
+    nres : int
+        The number of residues of the IDR as ``ldrs`` builds it (the `seq`
+        of :func:`split_long_idr`).
+
+    case, size, extra
+        As in :func:`split_long_idr`.
+
+    Returns
+    -------
+    list of tuple
+        The ``(start, stop)`` of each fragment, in the order they are
+        built: fragment `k` is ``seq[start:stop]``.
+    """
+    n_idr = nres - 2 - extra
     count = max(1, -(-n_idr // size))
     if count == 1:
-        return [seq]
+        return [(0, nres)]
     base, rest = divmod(n_idr, count)
     lengths = [base + int(i < rest) for i in range(count)]
     lengths[-1] += extra
-    fragments = []
+    ranges = []
     if case == disorder_cases[2]:
         start = 2
         for length in lengths:
-            fragments.append(seq[start - 2:start + length])
+            ranges.append((start - 2, start + length))
             start += length
     else:
-        end = len(seq) - 2
+        end = nres - 2
         for length in lengths:
-            fragments.append(seq[end - length:end + 2])
+            ranges.append((end - length, end + 2))
             end -= length
-    return fragments
+    return ranges
 
 
 def build_in_fragments(

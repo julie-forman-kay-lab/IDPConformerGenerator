@@ -17,6 +17,7 @@ from idpconfgen.libs import libcli
 from idpconfgen.libs.libbuild import (
     build_regex_substitutions,
     make_combined_regex,
+    reduce_dssp_codes,
     )
 from idpconfgen.libs.libfilter import regex_forward_no_overlap
 from idpconfgen.libs.libio import read_dict_from_json
@@ -144,7 +145,8 @@ def main(
         if dhelix: dssp_regexes.append("H")   # noqa: E701
         if dstrand: dssp_regexes.append("E")  # noqa: E701
 
-        dssps = '|'.join(v["dssp"] for v in db.values())
+        # loops, helices and strands are searched with the reduced codes
+        dssps = reduce_dssp_codes('|'.join(v["dssp"] for v in db.values()))
         dsspre = make_combined_regex(dssp_regexes)
         log.info(T("Indexing individual secondary structure codes"))
         log.info(S(f"Searching for regex: {dsspre}"))

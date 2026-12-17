@@ -97,6 +97,26 @@ We will be using agnostic secondary structure sampling here with ``--dany``.::
     
     Using the ``resre`` subclient like so above can help you with this.
 
+To bias the secondary structure of IDRs with custom secondary structure sampling (CSSS),
+give ``ldrs`` a CSSS.JSON file with ``-csss`` (and ``--dloop-off``).
+The CSSS.JSON file is created with the ``makecsss`` or ``csssconv`` subclients, and
+its residues are numbered from 1 along the whole sequence of ``cnot7.fasta``. The residues of the
+folded domain may be in the file, they are not used. Residues of the tails that are not in the
+file sample any secondary structure. For example, to sample only helices for residues 268-282
+of the C-terminal tail::
+
+    idpconfgen makecsss -cp '268-282 H 1.0' -o cnot7_csss.json
+
+    idpconfgen ldrs \
+        -db <PATH TO DATABASE.JSON> \
+        -seq cnot7.fasta \
+        --dloop-off \
+        -csss cnot7_csss.json \
+        -nc 100 \
+        -fld 4GMJ_CNOT7.pdb \
+        -of ./cnot7_ldrs_CSSS_faspr \
+        -n
+
 Any other parameters will only impact the disordered regions generated. Additional settings
 include ``-tol`` and ``-kt``, where the former sets a tolerance for clashes between the
 disordered tail(s) and folded domain while the latter acts as a switch to retain the

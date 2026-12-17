@@ -17,7 +17,12 @@ from idpconfgen.core.build_definitions import (
     distances_CA_C,
     distances_N_CA,
     )
-from idpconfgen.core.definitions import bgeo_CaCNp1, bgeo_Cm1NCa, bgeo_NCaC
+from idpconfgen.core.definitions import (
+    bgeo_CaCNp1,
+    bgeo_Cm1NCa,
+    bgeo_NCaC,
+    dssp_trans,
+    )
 from idpconfgen.libs.libcalc import (
     calc_all_vs_all_dists_njit,
     multiply_upper_diagonal_raw_njit,
@@ -590,14 +595,17 @@ def prepare_slice_dict(
         slice_dict[lmer_size] = slice_dict_
 
     # add single residue in case not selected by the user
+    # the builder uses the single residues when it does not find the larger
+    # fragments, hence they are searched as the other sizes: with the same
+    # secondary structures and residue substitutions
     if 1 not in slice_dict:
         xmers_1 = tuple(get_mers(input_seq, 1))
         _lmer_ignore, _pop = populate_dict_with_database(
             xmers_1,
-            res_tolerance=None,
+            res_tolerance=res_tolerance,
             primary=primary,
             secondary=secondary,
-            combined_dssps="L",
+            combined_dssps=combined_dssps,
             )
         slice_dict[1] = _pop
 
@@ -608,17 +616,29 @@ def prepare_slice_dict(
     if csss:
         ss_dict = {}
         csss_slice_dict = defaultdict(dict)
+        # here we cannot use the trick with `combined_dssps`
+        # because we need to know exactly which dssp we have found
+        ss_regexes = [(ss, re.compile(f"[{ss}]+")) for ss in dssp_regexes]
+        # slices with the same secondary structure string match the same
+        # dssps, so each different string is searched only once
+        ss_found = {}
         for lmer in slice_dict:  # lmer = 1, 2, 3, 4, 5
             for aa in slice_dict[lmer]:  # aa = altered_mer or altered_mer_P
                 # each sequence should have a new ss_dict
                 ss_dict = defaultdict(list)
                 for sd in slice_dict[lmer][aa]:  # sd is a slice() object
-                    # here we cannot use the trick with `combined_dssps`
-                    # because we need to know exactly which dssp we have found
-                    for ss in dssp_regexes:
-                        if re.fullmatch(f"[{ss}]+", secondary[sd]):
-                            # save sd to ss_dict
-                            ss_dict[ss].append(sd)
+                    sd_secondary = secondary[sd]
+                    try:
+                        sd_dssps = ss_found[sd_secondary]
+                    except KeyError:
+                        sd_dssps = ss_found[sd_secondary] = tuple(
+                            ss
+                            for ss, ss_regex in ss_regexes
+                            if ss_regex.fullmatch(sd_secondary)
+                            )
+                    for ss in sd_dssps:
+                        # save sd to ss_dict
+                        ss_dict[ss].append(sd)
                 csss_slice_dict[lmer][aa] = ss_dict
 
         return csss_slice_dict
@@ -1140,6 +1160,37 @@ def make_combined_regex(regexes):
         return "([" + regexes[0] + "]+)"
     else:
         raise AssertionError("Regexes are expected to have something.")
+
+
+def reduce_dssp_codes(secondary):
+    """
+    Write the secondary structure of the database with the reduced codes.
+
+    The DSSP codes are replaced by the reduced codes of loops (L),
+    helices (H) and strands (E), which is what `idpconfgen sscalc -rd`
+    does when the database is created: see `core.definitions.dssp_trans`.
+    The sampling options for loops, helices and strands search for the
+    reduced codes; this way they can use a database that has the DSSP
+    codes.
+
+    Parameters
+    ----------
+    secondary : str
+        The secondary structure of the database entries joined by "|",
+        as given by `libs.libfilter.aligndb`.
+
+    Returns
+    -------
+    str
+        The same string if it has the reduced codes already.
+    """
+    reduced = secondary.translate(dssp_trans)
+    if reduced != secondary:
+        log.info(S(
+            'The database has DSSP codes: reading them as the reduced codes '
+            'for loops (L), helices (H) and strands (E).'
+            ))
+    return reduced
 
 
 def populate_dict_with_database(

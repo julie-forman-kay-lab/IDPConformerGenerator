@@ -397,8 +397,10 @@ def add_argument_dhelix(parser):
             'This feature can be used in combination with --dstrand.'
             'To explore the three secondary structures, activate --dhelix and '
             '--dstrand, loop search is always active. '
-            'These features need to be used in combination with the `-rd` flag '
-            'in `idpconfgen sscalc`.'
+            'These features search for the reduced secondary structure codes '
+            '(L, H, E) of a database made with the `-rd` flag in '
+            '`idpconfgen sscalc`. If the database has the DSSP codes, they '
+            'are read as their reduced codes.'
             ),
         action="store_true",
         )
