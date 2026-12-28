@@ -119,7 +119,7 @@ find in the database for your protein system of choice. It is also possible to i
 as amino-acid substitutions to get a more accurate representation the number of hits in the database for your system::
 
     idpconfgen stats \
-        -db idpconfgen_database.json \
+        idpconfgen_database.json \
         -seq drksh3.fasta \
         --dloop-off \
         --dany \
@@ -137,7 +137,7 @@ number of hits and their associated PDBIDs in .JSON format::
         -n
 
     idpconfgen search \
-        -fpdb ./cull100pdbs/ \
+        ./cull100pdbs/ \
         -kw 'thermococcus,pro,beta' \
         -n
 
@@ -166,7 +166,6 @@ To plot the fractional secondary structure information::
 
     idpconfgen sscalc \
         ./drk_CSSSd2D_nosub_mcsce \
-        -u \
         -rd \
         -n \
         --plot filename=dssp_reduced_drk_.png
@@ -283,7 +282,7 @@ To request 3 nodes to generate 512,000 structures of the unfolded state of the d
 To merge all of the folders created by the multi-node jobs::
 
     idpconfgen merge \
-        -tgt /scratch/user/drk/ \
+        -src /scratch/user/drk/ \
         -des /scratch/user/drk/drk_CSSSd2D_nosub_multiple_mcsce \
         -pre drk_confs \
         -del
