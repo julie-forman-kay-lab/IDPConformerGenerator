@@ -2,8 +2,8 @@
 Calculate fragment statistics for the input sequence in the database.
 
 USAGE:
-    $ idpconfgen stats -db <DATABASE> -seq <INPUTSEQ>
-    $ idpconfgen stats -db <DATABASE> -seq <INPUTSEQ> -op <OUTPUT-PREFIX> -of <OUTPUT-FOLDER>
+    $ idpconfgen stats <DATABASE> -seq <INPUTSEQ>
+    $ idpconfgen stats <DATABASE> -seq <INPUTSEQ> -op <OUTPUT-PREFIX> -of <OUTPUT-FOLDER>
 """
 import argparse
 import json
@@ -74,11 +74,10 @@ def main(
         dloop_off=False,
         duser=False,
         dany=False,
-        residue_substitutions=None,
+        residue_tolerance=None,
         output_prefix=OUTPUT_PREFIX,
         output_folder=None,
         func=None,
-        **kwargs
         ):
     """# noqa: D205, D400, E501
     Performs main client logic.
@@ -96,9 +95,14 @@ def main(
         Path to the database.JSON file for IDPConfGen.
         Required for default func.
 
-    input_seq : str or Path
-        Primary sequence or path to the FASTA file.
+    input_seq : str or dict
+        Primary sequence, or the sequences of a FASTA file by their headers.
+        Only the first sequence is used, as in `idpconfgen build`.
         Required for default func.
+
+    residue_tolerance : dict, optional
+        Residues that can replace each residue of the input sequence when
+        searching the database. For example: `{"A": "AG"}`.
 
     output_prefix : str
         Prefix for the output files when comparing counts of fragment ID hits.
@@ -109,6 +113,15 @@ def main(
         Defaults to working directory. Optional for default func.
     """
     init_files(log, LOGFILESNAME)
+
+    if isinstance(input_seq, dict):
+        name, *ignored = input_seq
+        if ignored:
+            log.info(S(
+                f'The FASTA file has {len(input_seq)} sequences. '
+                f'Using only the first one: {name}.'
+                ))
+        input_seq = input_seq[name]
 
     dloop = not dloop_off
     any_def_loops = any((dloop, dhelix, dstrand))
@@ -198,16 +211,16 @@ def main(
 
     # Searches the input sequence fragments in the database.
     log.info(T("Creating fragments statistics for input sequence"))
-    if residue_substitutions:
-        sub_map = json.dumps(residue_substitutions)[1:-1]
+    if residue_tolerance:
+        sub_map = json.dumps(residue_tolerance)[1:-1]
         log.info(S(f"residue replacement map: {sub_map}"))
     data_to_plot = {}
 
     for mer_len, set_of_mers in imers.items():
         labels, data = data_to_plot.setdefault(mer_len, ([], []))
         for mer in set_of_mers:
-            if residue_substitutions:
-                mer = build_regex_substitutions(mer, residue_substitutions)
+            if residue_tolerance:
+                mer = build_regex_substitutions(mer, residue_tolerance)
             labels.append(mer)
             data.append(len(re.findall("(?=" + mer + ")", fastas)))
 

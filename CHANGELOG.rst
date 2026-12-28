@@ -9,6 +9,8 @@ While in version ``0``, minor and patch upgrades converge in the ``patch`` numbe
 Changelog
 =========
 
+* Minor logic fixes for older subclients ``stats``, ``search``, ``merge``, and ``sscalc``.
+
 v0.11.0 (2026-12-17)
 ------------------------------------------------------------
 
