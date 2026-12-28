@@ -10,6 +10,10 @@ multiple nodes are required for scalable parallelization.
 
 Generates "all*" and "cancel*" shell scripts to submit or cancel all jobs.
 
+Each job saves its conformers to its own folder, named after `--output-folder`
+and the random seed of the job. If `--output-folder` is not given, `--job-name`
+is used instead. Jobs start in the home folder, so give full paths.
+
 USAGE:
     $ idpconfgen sethpc \
         --destination <SAVE_DIRECTORY> \
@@ -25,6 +29,7 @@ USAGE:
 import argparse
 import os
 import re
+import shlex
 from copy import deepcopy
 from pathlib import Path
 
@@ -121,10 +126,29 @@ build_ap_group = ap.add_argument_group(
     "Commands for `idpconfgen build`",
     )
 
+# options of `build` that cannot be used together
+_exclusive_groups = {}
+for group in build_ap._mutually_exclusive_groups:
+    _new_group = build_ap_group.add_mutually_exclusive_group()
+    for action in group._group_actions:
+        _exclusive_groups[action] = _new_group
+
+# maps the parameters received in `main` to the options of `build`
+BUILD_OPTIONS = {}
+
+# custom actions of `build` are not kept: values are written to the job files
+# as they were given, and it is `build` that reads them.
 for action in build_ap._actions[1:]:
     args = deepcopy(action.__dict__)
     positional = args.pop("option_strings")
     args.pop("container")
+
+    _option = next(o for o in positional if o.startswith('--'))
+    if args["dest"] in BUILD_OPTIONS:
+        # -urestol and -edss50 share `dest`, and here we need to know which
+        # of them was given
+        args["dest"] = _option.lstrip('-').replace('-', '_')
+    BUILD_OPTIONS[args["dest"]] = _option
 
     if isinstance(action, argparse._StoreTrueAction):
         args["action"] = "store_true"
@@ -142,7 +166,38 @@ for action in build_ap._actions[1:]:
         args.pop("choices")
         args.pop("metavar")
 
-    build_ap_group.add_argument(*positional, **args)
+    _exclusive_groups.get(action, build_ap_group) \
+        .add_argument(*positional, **args)
+
+
+def make_build_command(params):
+    """
+    Write the `idpconfgen build` command to run in the job file.
+
+    Parameters
+    ----------
+    params : dict
+        The values for the `idpconfgen build` options. Keys are those of
+        `BUILD_OPTIONS`. Options that are `None` or `False` are not written.
+
+    Returns
+    -------
+    str
+        The command with one option per line. Values are quoted for the shell.
+    """
+    lines = ['idpconfgen build']
+    for name, value in params.items():
+        if value is None or value is False:
+            continue
+        words = [BUILD_OPTIONS[name]]
+        if isinstance(value, (list, tuple)):
+            words.extend(value)
+        elif value is not True:
+            words.append(value)
+        lines.append(' '.join(shlex.quote(str(word)) for word in words))
+
+    # nothing can follow the backslash, otherwise the command ends there
+    return f' \\{os.linesep}    '.join(lines)
 
 
 def main(
@@ -187,6 +242,11 @@ def main(
     mem : string, optional.
         Amount of RAM to use per node.
         Defaults to '32G'.
+
+    **kwargs
+        The parameters for `idpconfgen build`, see `BUILD_OPTIONS`.
+        If `output_folder` is not given, uses `job_name`. The random seed of
+        each job is added to the name of its output folder.
     """
     init_files(log, LOGFILESNAME)
     destination = make_folder_or_cwd(destination)
@@ -206,18 +266,18 @@ def main(
     # writes SBATCH headers
     __header = (
         "#!/bin/bash",
-        f"#SBATCH --account={account}",
-        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --account={shlex.quote(account)}",
+        f"#SBATCH --job-name={shlex.quote(job_name)}",
         "#SBATCH --nodes=1",
         f"#SBATCH --ntasks-per-node={ntasks_per_node}",
-        f"#SBATCH --mem={mem}",
-        f"#SBATCH --time={time_per_node}",
+        f"#SBATCH --mem={shlex.quote(mem)}",
+        f"#SBATCH --time={shlex.quote(time_per_node)}",
         )
     _header = os.linesep.join(__header) + os.linesep
 
     if mail_user:
         _header += (
-            f"#SBATCH --mail-user={mail_user}{os.linesep}"
+            f"#SBATCH --mail-user={shlex.quote(mail_user)}{os.linesep}"
             f"#SBATCH --mail-type=ALL{os.linesep}"
             )
 
@@ -243,49 +303,37 @@ def main(
     _tmp = (
         "module load scipy-stack dssp boost",
         "cd",
-        "source idpconfgen/bin/activate",
+        "source idpcgenv/bin/activate",
         'start_time="$(date -u +%s)"',
-        "idpconfgen build \ ",  # noqa: W605
-        "\t",
         )
 
-    _header += os.linesep.join(_tmp)
+    _header += os.linesep.join(_tmp) + os.linesep
 
     # trimming build arguments
     kwargs.pop('func', None)
     kwargs['ncores'] = ntasks_per_node
-    filtered = {k: v for k, v in kwargs.items() if v is not None}
-    kwargs.clear()
-    kwargs.update(filtered)
 
     # organizing output information
     output = []
     job_names = []
-    of = kwargs['output_folder']
+    # without a folder, `build` saves to the folder where the job runs, and
+    # jobs would overwrite the conformers of each other
+    of = kwargs.get('output_folder') or job_name
     for s in seeds:
         if s == seeds[-1]:
             kwargs['nconfs'] += remaining
         kwargs['random_seed'] = s
-        kwargs['output_folder'] += f'_rs{s}'
+        kwargs['output_folder'] = f'{of}_rs{s}'
         job_names.append(f'{job_name}_rs{s}.sh')
-        _output = _header
-
-        for arg in kwargs:
-            if isinstance(kwargs[arg], bool):
-                if kwargs[arg]:
-                    _output += f"--{arg} \ {os.linesep}\t"  # noqa: W605
-            else:
-                _output += f"--{arg} {kwargs[arg]} \ {os.linesep}\t"  # noqa: W605, E501
-        _output = _output[:-4]
+        _output = _header + make_build_command(kwargs)
         _output += os.linesep + os.linesep
         _output += (
             f'end_time="$(date -u +%s)"{os.linesep}'
             f'elapsed="$(($end_time-$start_time))"{os.linesep}'
             'echo "Total of $elapsed seconds elapsed to process: '
-            f'{job_name} rs {s}."{os.linesep}'
+            f'"{shlex.quote(job_name)}" rs {s}."{os.linesep}'
             )
         output.append(_output)
-        kwargs['output_folder'] = of
     log.info(S('done'))
 
     # saving shell scripts
@@ -300,12 +348,12 @@ def main(
         with open(Path(destination, f'run_{job_name}_all.sh'), mode="w") as wfile:  # noqa: E501
             wfile.write(f"#!/bin/bash{os.linesep}")
             for names in job_names:
-                wfile.write(f"sbatch {names}{os.linesep}")
+                wfile.write(f"sbatch {shlex.quote(names)}{os.linesep}")
 
         with open(Path(destination, f'cancel_{job_name}_all.sh'), mode="w") as wfile:  # noqa: E501
             wfile.write(f"#!/bin/bash{os.linesep}")
             for names in job_names:
-                wfile.write(f"scancel -n {names}{os.linesep}")
+                wfile.write(f"scancel -n {shlex.quote(names)}{os.linesep}")
         log.info(S('done'))
         log.info(S(f'Tip: to queue up {nodes} jobs, run: bash /{destination}/run_{job_name}_all.sh'))  # noqa: E501
     else:

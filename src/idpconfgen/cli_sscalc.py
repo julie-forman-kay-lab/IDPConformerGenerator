@@ -108,7 +108,11 @@ ap.add_argument(
 ap.add_argument(
     '-u',
     '--update',
-    help='Updates a previous SSCALC JSON file.',
+    help=(
+        'Path to a previous SSCALC JSON file. Its entries are saved to '
+        '`--output` together with the new ones. The file itself is not '
+        'modified, unless it is also the `--output`.'
+        ),
     type=Path,
     default=None,
     )
@@ -284,7 +288,8 @@ def main(
             shutil.rmtree(tmpdir)
 
     if update:
-        save_dictionary(previous.update(dssp_data), output)
+        previous.update(dssp_data)
+        save_dictionary(previous, output)
     else:
         save_dictionary(dssp_data, output)
 

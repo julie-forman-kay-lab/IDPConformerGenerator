@@ -2,7 +2,7 @@
 Conformer validator.
 
 USAGE:
-    $ idpconfgen validator FOLDER
+    $ idpconfgen validate FOLDER
 """
 import argparse
 import sys
@@ -41,7 +41,8 @@ from idpconfgen.logger import S, T, init_files, report_on_crash
 
 
 LOGFILESNAME = '.idpconfgen_validate'
-VALIDATION_PROTOCOLS = ('vdw2', 'vdw', 'bbl', 'bbd')
+# `vdw2` is not here because it is not implemented, see `generate_vdW_data`
+VALIDATION_PROTOCOLS = ('vdw', 'bbl', 'bbd')
 
 _name = 'validate'
 _help = 'Validate IDP conformers according to criteria.'
