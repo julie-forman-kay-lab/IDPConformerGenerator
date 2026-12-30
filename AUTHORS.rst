@@ -12,6 +12,7 @@ Contributors
 
 * `Alaa A. Shamandy`_  (Co-op student University of Toronto, Canada)
 * `Jie (Jerry) Li`_ (PhD student University of California Berkeley, USA)
+* `Junhao Chen`_
 
 All Authors
 -----------
@@ -26,11 +27,13 @@ All Authors
 * `Mojtaba Haghighatlari`_
 * `Teresa Head-Gordon`_
 * `Julie D. Forman-Kay`_
+* `Junhao Chen`_
 
 .. _Alaa A. Shamandy: https://github.com/AlaaShamandy
 .. _Jie (Jerry) Li: https://github.com/JerryJohnsonLee
 .. _João M. C. Teixeira: https://joaomcteixeira.github.io/
 .. _Julie D. Forman-Kay: https://github.com/julie-forman-kay-lab
+.. _Junhao Chen: https://github.com/yisuanwang
 .. _Robert M. Vernon: https://www.linkedin.com/in/robert-vernon-a6b49667/
 .. _Teresa Head-Gordon: https://github.com/THGLab
 .. _Zi Hao (Nemo) Liu: https://github.com/menoliu

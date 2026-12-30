@@ -9,6 +9,8 @@ While in version ``0``, minor and patch upgrades converge in the ``patch`` numbe
 Changelog
 =========
 
+* Removed loop-variable closure (``B023``) and redundant counter increment in ``extract_secondary_structure``, and added unit tests.
+
 v0.11.1 (2026-12-28)
 ------------------------------------------------------------
 

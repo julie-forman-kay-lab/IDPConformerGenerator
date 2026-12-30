@@ -7,6 +7,7 @@ import pytest
 from idpconfgen.libs.libhigherlevel import (
     bgeo_reduce,
     convert_bond_geo_lib,
+    extract_secondary_structure,
     get_separate_torsions,
     read_trimer_torsion_planar_angles,
     validate_backbone_labels_for_torsion,
@@ -120,3 +121,132 @@ def test_separate_torsions():
 def test_validate_backbone_labels_for_torsions(labels, expected):
     """Validate Backbone labels for torsions."""
     assert bool(validate_backbone_labels_for_torsion(labels)) == expected
+
+
+def _make_pdb_bytes(resids, atom_names=('N', 'CA', 'C'), start_serial=1):
+    """Build minimal fixed-column PDB ATOM lines for tests."""
+    lines = []
+    serial = start_serial
+    for resseq in resids:
+        for atom in atom_names:
+            lines.append(
+                f'ATOM  {serial:5d}  {atom:<3s} ALA A{resseq:4d}    '
+                f'   0.000   0.000   0.000  1.00  0.00           C  '
+                )
+            serial += 1
+    return '\n'.join(lines).encode()
+
+
+def test_extract_secondary_structure_multiple_segments_and_filters():
+    """Extract multiple SS segments with atom, structure, and size filters."""
+    pdb_bytes = _make_pdb_bytes([1, 2, 3, 4, 5, 6, 7])
+    ssdata = {
+        'TEST_A': {
+            'dssp': 'HHLLEHH',
+            'resids': '1,2,3,4,5,6,7',
+            },
+        }
+
+    # Extract all structures and all atoms
+    all_segments = dict(
+        extract_secondary_structure(('TEST_A.pdb', pdb_bytes), ssdata)
+        )
+    assert set(all_segments.keys()) == {
+        'TEST_A_H_0.pdb',
+        'TEST_A_H_1.pdb',
+        'TEST_A_L_0.pdb',
+        'TEST_A_E_0.pdb',
+        }
+    assert all_segments['TEST_A_H_0.pdb'] == _make_pdb_bytes(
+        [1, 2], start_serial=1
+        )
+    assert all_segments['TEST_A_L_0.pdb'] == _make_pdb_bytes(
+        [3, 4], start_serial=7
+        )
+    assert all_segments['TEST_A_E_0.pdb'] == _make_pdb_bytes(
+        [5], start_serial=13
+        )
+    assert all_segments['TEST_A_H_1.pdb'] == _make_pdb_bytes(
+        [6, 7], start_serial=16
+        )
+
+    # Filter by minimum length and structure list
+    filtered = dict(
+        extract_secondary_structure(
+            ('TEST_A.pdb', pdb_bytes),
+            ssdata,
+            minimum=2,
+            structure=['H', 'E'],
+            )
+        )
+    assert set(filtered.keys()) == {'TEST_A_H_0.pdb', 'TEST_A_H_1.pdb'}
+
+    # Filter by atom names as str, bytes, and mixed sequences
+    for atom_arg in (['N', 'CA'], [b'N', b'CA'], [b'N', 'CA']):
+        by_atoms = dict(
+            extract_secondary_structure(
+                ('TEST_A', pdb_bytes),
+                ssdata,
+                atoms=atom_arg,
+                structure='H',
+                )
+            )
+        assert set(by_atoms.keys()) == {'TEST_A_H_0.pdb', 'TEST_A_H_1.pdb'}
+        for key, expected_resids in (
+                ('TEST_A_H_0.pdb', {b'1', b'2'}),
+                ('TEST_A_H_1.pdb', {b'6', b'7'}),
+                ):
+            rows = by_atoms[key].split(b'\n')
+            assert len(rows) == 4
+            assert {r[12:16].strip() for r in rows} == {b'N', b'CA'}
+            assert {r[22:26].strip() for r in rows} == expected_resids
+
+
+def test_extract_secondary_structure_pdb_key_fallback_and_real_pdb():
+    """Support `.pdb` dict keys in ssdata and real PDB byte streams."""
+    pdb_bytes = tcommons.EXPL_A.read_bytes()
+    ssdata = {
+        'EXPL_A.pdb': {
+            'dssp': 'HHLHH',
+            'resids': '4,5,6,7,8',
+            },
+        }
+    segments = dict(
+        extract_secondary_structure(
+            (str(tcommons.EXPL_A), pdb_bytes),
+            ssdata,
+            atoms=['CA'],
+            minimum=2,
+            structure='H',
+            )
+        )
+    assert set(segments.keys()) == {'EXPL_A_H_0.pdb', 'EXPL_A_H_1.pdb'}
+    seg0_lines = segments['EXPL_A_H_0.pdb'].split(b'\n')
+    seg1_lines = segments['EXPL_A_H_1.pdb'].split(b'\n')
+    assert [line[22:26].strip() for line in seg0_lines] == [b'4', b'5']
+    assert [line[22:26].strip() for line in seg1_lines] == [b'7', b'8']
+    assert all(line[12:16].strip() == b'CA' for line in seg0_lines + seg1_lines)
+
+
+def test_extract_secondary_structure_rejects_list_all():
+    """Reject ['all'] for atoms or structure as guarded by assertions."""
+    pdb_bytes = _make_pdb_bytes([1])
+    ssdata = {'TEST': {'dssp': 'H', 'resids': '1'}}
+
+    with pytest.raises(AssertionError):
+        list(
+            extract_secondary_structure(
+                ('TEST', pdb_bytes),
+                ssdata,
+                atoms=['all'],
+                )
+            )
+
+    with pytest.raises(AssertionError):
+        list(
+            extract_secondary_structure(
+                ('TEST', pdb_bytes),
+                ssdata,
+                structure=['all'],
+                )
+            )

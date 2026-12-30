@@ -5,7 +5,6 @@ Function which operate with several libraries
 and are defined here to avoid circular imports.
 """
 import re
-from contextlib import suppress
 from functools import partial, reduce
 
 import numpy as np
@@ -224,20 +223,17 @@ def extract_secondary_structure(
     else:
         ss_to_isolate = set(structure)
 
-    # general lines filters
-    line_filters = []
-    LF_append = line_filters.append
-    LF_pop = line_filters.pop
-
-    # in atoms filter
     if atoms != 'all':
-        with suppress(AttributeError):  # it is more common to receive str
-            atoms = [c.encode() for c in atoms]
-        line_filters.append(lambda x: x[atom_name].strip() in atoms)
+        atom_set = {
+            a.encode() if isinstance(a, str) else a
+            for a in atoms
+            }
+    else:
+        atom_set = None
 
     dssp_slices = group_by(pdbdd['dssp'])
     # DR stands for dssp residues
-    DR = [c for c in pdbdd['resids'].encode().split(b',')]
+    DR = pdbdd['resids'].encode().split(b',')
 
     for ss in ss_to_isolate:
 
@@ -246,16 +242,20 @@ def extract_secondary_structure(
 
         for counter, seg_slice in enumerate(minimum_size):
 
-            LF_append(lambda x: x[atom_resSeq].strip() in DR[seg_slice])  # noqa: E501, B023
+            seg_resids = set(DR[seg_slice])
+            if atom_set is None:
+                lines = (
+                    line for line in pdbdata
+                    if line[atom_resSeq].strip() in seg_resids
+                    )
+            else:
+                lines = (
+                    line for line in pdbdata
+                    if line[atom_name].strip() in atom_set
+                    and line[atom_resSeq].strip() in seg_resids
+                    )
 
-            pdb = b'\n'.join(
-                line for line in pdbdata if all(f(line) for f in line_filters)
-                )
-            LF_pop()
-
-            yield f'{pdbname}_{ss}_{counter}.pdb', pdb
-
-            counter += 1
+            yield f'{pdbname}_{ss}_{counter}.pdb', b'\n'.join(lines)
 
 
 def get_torsionsJ(
